@@ -551,15 +551,18 @@ app.post('/v1/chat/completions', async (req, res) => {
     // are excluded on purpose: model is replaced per-attempt, and
     // reasoning_effort is translated by getReasoningPayload().
     const { model: _droppedModel, reasoning_effort: _droppedReasoningEffort, ...forwardedFields } = req.body;
-
+   
     const baseRequest = {
       ...forwardedFields,
       temperature: temperature ?? 0.7,
+
+      // Prevent negative frequency penalty from encouraging repetition.
+      frequency_penalty: 0,
+
       max_tokens: Math.min(max_tokens ?? 2048, MAX_TOKENS_LIMIT),
       stream: stream || false
     };
 
-   
     console.log(
       `[REQUEST] model=${requestedModel} stream=${baseRequest.stream} max_tokens=${baseRequest.max_tokens}`
     );
