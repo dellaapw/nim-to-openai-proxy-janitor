@@ -559,6 +559,10 @@ app.post('/v1/chat/completions', async (req, res) => {
       stream: stream || false
     };
 
+    console.log(
+      `[REQUEST] model=${requestedModel} stream=${baseRequest.stream} max_tokens=${baseRequest.max_tokens}`
+    );
+    
     const { response, model: usedModel } = await callWithFallback(
       baseRequest,
       modelChain,
