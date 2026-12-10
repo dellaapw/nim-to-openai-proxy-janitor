@@ -412,7 +412,7 @@ app.get('/', (req, res) => {
 app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
-    version: '2.7.1-fixes'
+    version: '2.7.2-stream-summary'
   });
 });
 
@@ -584,6 +584,8 @@ app.post('/v1/chat/completions', async (req, res) => {
       let doneSent = false;
       let cleanedUp = false;
       let debugChunks = 0; // limits [DEBUG] stream logging to the first chunks
+      // Always-on counters for the [STREAM] Summary log line.
+      let statRawContent = 0, statRawReasoning = 0, statOutContent = 0, statFinish = null;
       const normalizer = new StreamNormalizer(usedModel);
       // See tools.js — catches models that leak tool calls into content as a
       // raw <tool_call> tag instead of NIM's structured tool_calls field.
@@ -615,12 +617,15 @@ app.post('/v1/chat/completions', async (req, res) => {
         try {
           const data = JSON.parse(line.slice(6));
           const delta = data.choices?.[0]?.delta;
+          if (data.choices?.[0]?.finish_reason) statFinish = data.choices[0].finish_reason;
 
           if (DEBUG_MODE && debugChunks < 15) {
             console.log('[DEBUG][RAW]', line.slice(0, 300));
           }
 
           if (delta) {
+            statRawContent += (delta.content || '').length;
+            statRawReasoning += (delta.reasoning_content || delta.reasoning || '').length;
             const normalizedDelta = normalizer.processDelta(delta);
             let clientContent = '';
 
@@ -655,6 +660,7 @@ app.post('/v1/chat/completions', async (req, res) => {
             }
 
             delta.content = clientContent;
+            statOutContent += clientContent.length;
 
             // Keep a structured reasoning field alongside inline tags.
             if (SHOW_REASONING && normalizedDelta.reasoning) {
@@ -710,6 +716,7 @@ app.post('/v1/chat/completions', async (req, res) => {
       });
 
       upstreamStream.on('end', () => {
+        console.log(`[STREAM] Summary: raw content=${statRawContent}, raw reasoning=${statRawReasoning}, sent content=${statOutContent}, finish=${statFinish}`);
         buffer += decoder.end();
         if (buffer.trim()) {
           for (const line of buffer.split('\n')) {
