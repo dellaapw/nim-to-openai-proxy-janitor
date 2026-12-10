@@ -247,6 +247,7 @@ function getReasoningPayload(model, enableThinking, clientReasoningEffort, hasTo
     }
 
   
+
 case 'nvidia/nemotron-3-ultra-550b-a55b': {
   const payload = {
     chat_template_kwargs: {
@@ -258,13 +259,8 @@ case 'nvidia/nemotron-3-ultra-550b-a55b': {
     payload.chat_template_kwargs.low_effort = true;
   }
 
-  if (hasTools) {
-    payload.chat_template_kwargs.force_nonempty_content = true;
-  }
-
   return payload;
 }
-
 
     case 'qwen/qwen3.5-397b-a17b': {
       // Model appears to default to thinking-on in its chat template. Only send
