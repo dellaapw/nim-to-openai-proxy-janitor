@@ -559,10 +559,24 @@ app.post('/v1/chat/completions', async (req, res) => {
       stream: stream || false
     };
 
+   
     console.log(
       `[REQUEST] model=${requestedModel} stream=${baseRequest.stream} max_tokens=${baseRequest.max_tokens}`
     );
-    
+
+    console.log('[GENERATION PARAMS]', JSON.stringify({
+      temperature: baseRequest.temperature,
+      top_p: baseRequest.top_p,
+      frequency_penalty: baseRequest.frequency_penalty,
+      presence_penalty: baseRequest.presence_penalty,
+      repetition_penalty: baseRequest.repetition_penalty,
+      stop: baseRequest.stop,
+      seed: baseRequest.seed,
+      max_tokens: baseRequest.max_tokens,
+      max_completion_tokens: baseRequest.max_completion_tokens,
+      tools: !!baseRequest.tools
+    }));
+
     const { response, model: usedModel } = await callWithFallback(
       baseRequest,
       modelChain,
@@ -598,10 +612,10 @@ app.post('/v1/chat/completions', async (req, res) => {
       const cleanup = () => {
         if (cleanedUp) return;
         cleanedUp = true;
+
         if (upstreamStream) {
           upstreamStream.removeAllListeners();
         }
-        req.removeAllListeners('close');
       };
 
       const processLine = (line) => {
@@ -804,16 +818,26 @@ app.post('/v1/chat/completions', async (req, res) => {
         cleanup();
       });
 
-      req.on('close', () => {
-        const clientGone = req.destroyed || !res.writable;
+    
+      res.on('close', () => {
+        const clientGone = !res.writableEnded;
+
         if (!streamEndedCleanly && clientGone) {
           console.warn('[STREAM] Client disconnected prematurely');
         }
-        if (upstreamStream && !upstreamStream.destroyed && !streamEndedCleanly) {
+
+        if (
+          clientGone &&
+          upstreamStream &&
+          !upstreamStream.destroyed &&
+          !streamEndedCleanly
+        ) {
           upstreamStream.destroy();
         }
+
         cleanup();
       });
+
     } else {
       // Non-streaming response
       const openaiResponse = {
