@@ -23,8 +23,8 @@ const SKIP_VALIDATION = process.env.SKIP_VALIDATION === 'true';
 const DISCORD_WEBHOOK_URL = process.env.DISCORD_WEBHOOK_URL;
 
 // DEBUG_MODE=true enables verbose logging: the reasoning payload sent on
-// each fallback attempt, plus the full request body and upstream error
-// response whenever an attempt fails.
+// each fallback attempt, the full request body and upstream error response
+// whenever an attempt fails, and the first few raw/outgoing stream chunks.
 const DEBUG_MODE = process.env.DEBUG_MODE === 'true';
 
 const MAX_TOKENS_LIMIT = 65536;
@@ -32,22 +32,17 @@ const MAX_TOKENS_LIMIT = 65536;
 // Time-to-first-byte ceiling for a model attempt before it's treated as
 // failed and the fallback chain moves to the next model. Reasoning models
 // get a longer allowance since "thinking" before the first token can
-// legitimately take much longer than a small fast model — a single shared
-// timeout would misread a slow-but-working reasoning attempt as failed and
-// demote it to a weaker fallback that never even tried to think.
+// legitimately take much longer than a small fast model.
 //
 // Both values are env-configurable, but check them against your deployment
-// platform's own function/request duration limit before raising them — a
-// timeout set longer than the platform allows just means the platform kills
-// the request first, regardless of what's configured here (e.g. serverless
-// platforms commonly cap function duration well under 10 minutes by default).
+// platform's own request duration limit before raising them.
 const REQUEST_TIMEOUT_MS = Number(process.env.REQUEST_TIMEOUT_MS) || 180000;
 const REASONING_REQUEST_TIMEOUT_MS = Number(process.env.REASONING_REQUEST_TIMEOUT_MS) || 480000;
 const VALIDATION_TIMEOUT_MS = 15000;
 const MAX_BUFFER_SIZE = 1024 * 1024; // 1MB
 
 if (ENABLE_THINKING_MODE) console.log('[CONFIG] Thinking mode: ENABLED');
-if (DEBUG_MODE) console.log('[CONFIG] Debug mode: ENABLED (verbose reasoning + fallback logging)');
+if (DEBUG_MODE) console.log('[CONFIG] Debug mode: ENABLED (verbose reasoning + fallback + stream logging)');
 
 // ─── Config validation ──────────────────────────────────────────────────────
 
@@ -61,6 +56,12 @@ function validateConfig() {
 validateConfig();
 
 // ─── Model Mapping ─────────────────────────────────────────────────────────
+// Alias names MUST be lowercase: incoming model names are lowercased before
+// lookup, so "Gemini-pro" and "gemini-pro" both resolve here.
+//
+// NOTE: gemini-pro and gemini-flash point at models that appear in the live
+// NVIDIA catalog but are not verified as free/available. If one of them
+// misbehaves, swap it for another ID from /v1/models.
 
 const MODEL_MAPPING = {
   'gpt-3.5-turbo': 'nvidia/nemotron-3-super-120b-a12b',
@@ -69,7 +70,8 @@ const MODEL_MAPPING = {
   'gpt-4-turbo': 'moonshotai/kimi-k2.6',
   'claude-3-opus': 'openai/gpt-oss-120b',
   'claude-3-sonnet': 'openai/gpt-oss-20b',
-  'gemini-pro': 'nvidia/llama-3.3-nemotron-super-49b-v1.5',
+  'gemini-pro': 'moonshotai/kimi-k3.1-pro',
+  'gemini-flash': 'z-ai/glm-5.3-flash',
   'gemini-turbo': 'meta/llama-3.3-70b-instruct',
   'gemini-turbo?': 'abacusai/dracarys-llama-3.1-70b-instruct',
   'gpt-3.5o': 'nvidia/nemotron-mini-4b-instruct',
@@ -89,30 +91,24 @@ const MODEL_MAPPING = {
 };
 
 // Default model used when an unrecognized alias is requested.
-const DEFAULT_MODEL = 'nvidia/llama-3.3-nemotron-super-49b-v1.5';
+// (The old default, nvidia/llama-3.3-nemotron-super-49b-v1.5, now returns
+// HTTP 410 Gone from NVIDIA and was removed.)
+const DEFAULT_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b';
 
 const FALLBACK_MODELS = [
   'mistralai/mistral-medium-3.5-128b',
   'mistralai/mistral-small-4-119b-2603',
-  'nvidia/llama-3.3-nemotron-super-49b-v1.5',
   'google/gemma-4-31b-it'
 ];
 
 // ─── Middleware ─────────────────────────────────────────────────────────────
 
 app.use(cors());
-// Set high since some long-context models in this mapping support up to
-// ~1M tokens, and a realistic conversation history can approach that size
-// once JSON-encoded. Note that some serverless platforms enforce their own
-// hard request-body cap at the infrastructure level regardless of this
-// setting (e.g. Vercel caps at 4.5 MB and isn't configurable from app code)
-// — check your platform's limits if you expect genuinely large payloads.
+// Set high since some long-context models support very large contexts.
 app.use(express.json({ limit: '50mb' }));
 
 // Catch malformed JSON bodies so clients get a clean OpenAI-style error
-// instead of Express's default HTML error page. Without this, a broken
-// request body never reaches the route handler's try/catch at all — Express
-// throws during body parsing, before routing happens.
+// instead of Express's default HTML error page.
 app.use((err, req, res, next) => {
   if (err && err.type === 'entity.parse.failed') {
     return res.status(400).json({
@@ -126,11 +122,7 @@ app.use((err, req, res, next) => {
   next(err);
 });
 
-// Extract token AFTER "Bearer " prefix, compare only the token. Uses
-// startsWith + slice rather than split(' ') — split produces the wrong
-// array length (and silently rejects an otherwise-valid header) on anything
-// but exactly one space, e.g. "Bearer  <token>" with a doubled space or
-// trailing whitespace on the token itself.
+// Extract token AFTER "Bearer " prefix, compare only the token.
 function extractBearerToken(authHeader) {
   if (!authHeader || typeof authHeader !== 'string') return null;
   const trimmed = authHeader.trim();
@@ -177,12 +169,6 @@ app.use((req, res, next) => {
   next();
 });
 
-// ─── Validation ─────────────────────────────────────────────────────────────
-
-// Fetches the live set of model IDs currently in NIM's catalog. Shared by
-// the startup validateModels() check and the GET /v1/models?live=true route
-// below, so there's one implementation of "ask NIM what's actually there"
-// instead of two that can quietly drift apart.
 // ─── Dynamic Model Catalog ────────────────────────────────────────────────
 
 const MODEL_CACHE_TTL_MS =
@@ -237,8 +223,8 @@ async function fetchLiveModelIds() {
 
 // ─── Free Chat Model Filter ───────────────────────────────────────────────
 
-// Curated chat/RP candidates based on the NVIDIA Free Endpoint
-// list supplied by the user. This is not an API-verified pricing flag.
+// Curated chat/RP candidates based on the NVIDIA Free Endpoint list.
+// This is not an API-verified pricing flag.
 const FREE_CHAT_MODEL_HINTS = [
   'z-ai/glm-5.3-flash',
   'kimi-k3.1-pro',
@@ -373,8 +359,6 @@ async function callWithFallback(baseRequest, models, enableThinking, clientReaso
         err.response?.status,
         err.response?.data?.error?.message || err.message
       );
-      // Full request body + full upstream error, not just the one-line
-      // message above — useful for spotting a bad payload shape quickly.
       if (DEBUG_MODE) {
         console.log(`[DEBUG] Full request body sent to ${model}:`, JSON.stringify(fullRequest));
         console.log(`[DEBUG] Full upstream error response:`, JSON.stringify(err.response?.data || null));
@@ -387,11 +371,6 @@ async function callWithFallback(baseRequest, models, enableThinking, clientReaso
 
 // ─── Routes ────────────────────────────────────────────────────────────────
 
-// Without this route, visiting the base URL in a browser hits the auth
-// middleware below (which a browser can't pass, since it sends no
-// Authorization header) and returns a bare 403 — easy to mistake for "the
-// proxy is down." This route just confirms it's up and points to the real
-// endpoints.
 app.get('/', (req, res) => {
   res.type('html').send(`<!DOCTYPE html>
 <html lang="en">
@@ -433,7 +412,7 @@ app.get('/', (req, res) => {
 app.get('/health', (req, res) => {
   res.json({
     status: 'ok',
-    version: '2.7.0-dynamic-catalog'
+    version: '2.7.1-fixes'
   });
 });
 
@@ -517,59 +496,60 @@ app.post('/v1/chat/completions', async (req, res) => {
   try {
     const { model, max_tokens, temperature, stream, reasoning_effort } = req.body;
 
-        let primaryModel = MODEL_MAPPING[model];
+    // Case-insensitive alias lookup: JanitorAI may send "Gemini-pro".
+    const requestedModel = typeof model === 'string' ? model.trim().toLowerCase() : model;
+    let primaryModel = MODEL_MAPPING[requestedModel];
 
     // Allow direct calls using actual NVIDIA catalog model IDs.
-    if (!primaryModel && typeof model === 'string') {
+    if (!primaryModel && typeof requestedModel === 'string') {
       try {
         const liveIds = await fetchLiveModelCatalog();
         const dynamicIds = getDynamicChatModels(liveIds);
+        const match = dynamicIds.find(id => id.toLowerCase() === requestedModel);
 
-        if (dynamicIds.includes(model)) {
-          primaryModel = model;
-          console.log(`[DISCOVERY] Direct model selected: ${model}`);
+        if (match) {
+          primaryModel = match;
+          console.log(`[DISCOVERY] Direct model selected: ${match}`);
         }
       } catch (err) {
         console.warn(`[DISCOVERY] Dynamic lookup failed: ${err.message}`);
       }
     }
 
-   // Preserve the existing default behavior for unknown model names.
-if (!primaryModel) {
-  console.warn(
-    `[PROXY] Unknown model "${model}", falling back to default: ${DEFAULT_MODEL}`
-  );
-  primaryModel = DEFAULT_MODEL;
-}
+    // Default behavior for unknown model names.
+    if (!primaryModel) {
+      console.warn(
+        `[PROXY] Unknown model "${model}", falling back to default: ${DEFAULT_MODEL}`
+      );
+      primaryModel = DEFAULT_MODEL;
+    }
 
-// Dynamic fallback candidates are discovered from the live catalog.
-// Keep the list limited to avoid excessively long fallback chains.
-let dynamicFallbacks = [];
+    // Dynamic fallback candidates are discovered from the live catalog.
+    // Keep the list limited to avoid excessively long fallback chains.
+    let dynamicFallbacks = [];
 
-try {
-  const liveIds = await fetchLiveModelCatalog();
-  dynamicFallbacks = getDynamicChatModels(liveIds)
-    .filter(id => id !== primaryModel)
-    .slice(0, 8);
-} catch (err) {
-  console.warn(`[DISCOVERY] Dynamic fallback unavailable: ${err.message}`);
-}
+    try {
+      const liveIds = await fetchLiveModelCatalog();
+      dynamicFallbacks = getDynamicChatModels(liveIds)
+        .filter(id => id !== primaryModel)
+        .slice(0, 8);
+    } catch (err) {
+      console.warn(`[DISCOVERY] Dynamic fallback unavailable: ${err.message}`);
+    }
 
-// Dynamic models are prioritized before legacy fallbacks.
-const modelChain = [
-  ...new Set([
-    primaryModel,
-    ...dynamicFallbacks,
-    ...FALLBACK_MODELS
-  ])
-];
+    // Dynamic models are prioritized before legacy fallbacks.
+    const modelChain = [
+      ...new Set([
+        primaryModel,
+        ...dynamicFallbacks,
+        ...FALLBACK_MODELS
+      ])
+    ];
+
     // Forward every field the client sent (top_p, stop, seed, tools,
-    // tool_choice, response_format, etc.) rather than a narrow whitelist, so
-    // nothing a client relies on silently vanishes. `model` and
-    // `reasoning_effort` are excluded on purpose: model gets replaced
-    // per-attempt below, and reasoning_effort is translated into the correct
-    // per-model shape by getReasoningPayload() — forwarding the raw value too
-    // would leak a redundant/conflicting field alongside the translated one.
+    // tool_choice, response_format, etc.). `model` and `reasoning_effort`
+    // are excluded on purpose: model is replaced per-attempt, and
+    // reasoning_effort is translated by getReasoningPayload().
     const { model: _droppedModel, reasoning_effort: _droppedReasoningEffort, ...forwardedFields } = req.body;
 
     const baseRequest = {
@@ -603,10 +583,10 @@ const modelChain = [
       let reasoningOpen = false;
       let doneSent = false;
       let cleanedUp = false;
+      let debugChunks = 0; // limits [DEBUG] stream logging to the first chunks
       const normalizer = new StreamNormalizer(usedModel);
-      // See tools.js — catches models (GLM-5.2, nemotron-3-super confirmed)
-      // that leak tool calls into content as a raw <tool_call> tag instead
-      // of NIM's structured tool_calls field.
+      // See tools.js — catches models that leak tool calls into content as a
+      // raw <tool_call> tag instead of NIM's structured tool_calls field.
       const toolRecovery = new ToolCallStreamRecovery();
 
       const cleanup = () => {
@@ -621,10 +601,8 @@ const modelChain = [
       const processLine = (line) => {
         if (!line.startsWith('data: ')) return;
 
-        // Exact match only. .includes() would false-positive on any legitimate
-        // model output that happens to contain the literal substring "[DONE]"
-        // in its generated content (e.g. a coding/task-tracking response),
-        // silently truncating the reply right there.
+        // Exact match only. .includes() would false-positive on any
+        // legitimate model output containing the literal "[DONE]".
         if (line.trim() === 'data: [DONE]') {
           if (!doneSent) {
             safeWrite(res, 'data: [DONE]\n\n');
@@ -637,6 +615,10 @@ const modelChain = [
         try {
           const data = JSON.parse(line.slice(6));
           const delta = data.choices?.[0]?.delta;
+
+          if (DEBUG_MODE && debugChunks < 15) {
+            console.log('[DEBUG][RAW]', line.slice(0, 300));
+          }
 
           if (delta) {
             const normalizedDelta = normalizer.processDelta(delta);
@@ -664,29 +646,17 @@ const modelChain = [
             }
 
             // Recover tool calls the backend leaked into content as a raw
-            // <tool_call> tag instead of a structured field (confirmed
-            // upstream bug — see tools.js). Must run on the
-            // final clientContent (post reasoning-split, post inline-tag
-            // formatting) since that's the actual text stream being built.
+            // <tool_call> tag. Must run on the final clientContent.
             const { content: recoveredContent, toolCallDeltas } = toolRecovery.process(clientContent);
             clientContent = recoveredContent;
             if (toolCallDeltas.length > 0) {
               delta.tool_calls = toolCallDeltas;
-              // Force the signal even if upstream's own finish_reason on this
-              // chunk was null/'stop' — a recovered tool call means the
-              // model's actual intent was a tool_calls turn, and
-              // OpenAI-compatible clients key off this field to decide
-              // whether to execute a tool vs. treat the turn as finished prose.
               if (data.choices[0]) data.choices[0].finish_reason = 'tool_calls';
             }
 
             delta.content = clientContent;
 
-            // Keep a structured reasoning field alongside inline tags in
-            // content. Some clients parse the inline <thinking> tags;
-            // others (OpenRouter-style apps) look for a separate
-            // `reasoning`/`reasoning_content` field to render their own
-            // collapsible thinking UI. Send both so either style works.
+            // Keep a structured reasoning field alongside inline tags.
             if (SHOW_REASONING && normalizedDelta.reasoning) {
               delta.reasoning = normalizedDelta.reasoning;
               delta.reasoning_content = normalizedDelta.reasoning;
@@ -694,6 +664,11 @@ const modelChain = [
               delete delta.reasoning;
               delete delta.reasoning_content;
             }
+          }
+
+          if (DEBUG_MODE && debugChunks < 15) {
+            console.log('[DEBUG][OUT]', JSON.stringify(data.choices?.[0]).slice(0, 300));
+            debugChunks++;
           }
 
           safeWrite(res, `data: ${JSON.stringify(data)}\n\n`);
@@ -745,8 +720,8 @@ const modelChain = [
         const flushedDelta = normalizer.flush();
 
         // Stream ended while still mid <tool_call> tag (e.g. cut off by
-        // max_tokens before the closing tag arrived). Surface the raw
-        // partial tag as text rather than silently dropping it.
+        // max_tokens). Surface the raw partial tag as text instead of
+        // silently dropping it.
         const toolRecoveryLeftover = toolRecovery.flush();
         if (toolRecoveryLeftover) {
           console.warn('[TOOL_CALL_RECOVERY] Stream ended mid <tool_call> tag; flushing raw text instead of dropping it.');
@@ -757,7 +732,6 @@ const modelChain = [
           let clientContent = '';
 
           if (SHOW_REASONING && inlineReasoning) {
-            // Inline reasoning format: bake <thinking> tags into content.
             if (flushedDelta.reasoning && !reasoningOpen) {
               clientContent += `<thinking>\n${flushedDelta.reasoning}`;
               reasoningOpen = true;
@@ -772,17 +746,12 @@ const modelChain = [
               clientContent += flushedDelta.content;
             }
           } else {
-            // Default behavior: clean content, no inline tags
             clientContent = flushedDelta.content || '';
           }
 
           const finalChunk = { choices: [{ delta: {} }] };
           if (clientContent) finalChunk.choices[0].delta.content = clientContent;
 
-          // Mirror the per-chunk handling above: leftover reasoning text
-          // must also reach structured-format clients, not just get folded
-          // into inline tags. Previously this was dropped entirely whenever
-          // SHOW_REASONING was on but inlineReasoning was off.
           if (SHOW_REASONING && !inlineReasoning && flushedDelta.reasoning) {
             finalChunk.choices[0].delta.reasoning = flushedDelta.reasoning;
             finalChunk.choices[0].delta.reasoning_content = flushedDelta.reasoning;
@@ -793,11 +762,7 @@ const modelChain = [
           }
         }
 
-        // A model can get cut off mid-reasoning (e.g. hits max_tokens while
-        // still inside a <think> block, never emitting the closing tag).
-        // If we opened an inline <thinking> tag earlier and nothing above
-        // closed it, close it now so inline-format clients aren't left with
-        // an unterminated tag.
+        // Close an inline <thinking> tag if the model got cut off mid-reasoning.
         if (SHOW_REASONING && inlineReasoning && reasoningOpen) {
           safeWrite(res, `data: ${JSON.stringify({ choices: [{ delta: { content: '\n</thinking>\n' } }] })}\n\n`);
           reasoningOpen = false;
@@ -843,8 +808,8 @@ const modelChain = [
       const openaiResponse = {
         id: `chatcmpl-${Date.now()}`,
         object: 'chat.completion',
-        // Report the model that actually answered (which may differ from the
-        // requested alias if a fallback kicked in), not the raw client input.
+        // Report the model that actually answered (may differ from the
+        // requested alias if a fallback kicked in).
         model: usedModel,
         created: Math.floor(Date.now() / 1000),
         choices: (response.data.choices || []).map((choice, i) => {
@@ -853,13 +818,11 @@ const modelChain = [
           const reasoning = normalizedChoice.message?.reasoning || '';
 
           // Recover tool calls the backend leaked into content as a raw
-          // <tool_call> tag instead of NIM's structured tool_calls field
-          // (confirmed upstream bug — see tools.js).
+          // <tool_call> tag (see tools.js).
           const { content: cleanedContent, toolCalls: recoveredToolCalls } = extractLeakedToolCalls(content);
           content = cleanedContent;
 
           if (SHOW_REASONING && inlineReasoning && reasoning) {
-            // Inline reasoning format: bake <thinking> tags into content.
             content = `<thinking>\n${reasoning}\n</thinking>\n\n${content}`;
           }
 
@@ -870,18 +833,12 @@ const modelChain = [
               ...(normalizedChoice.message?.tool_calls || []),
               ...recoveredToolCalls
             ];
-            // A present-but-whitespace-only content string alongside
-            // tool_calls trips up some client-side agent loops that expect
-            // null content on a tool-call turn (mirrors real OpenAI
-            // tool-call responses, which always send content: null).
+            // Real OpenAI tool-call responses send content: null.
             if (!finalMessage.content || !finalMessage.content.trim()) {
               finalMessage.content = null;
             }
           }
 
-          // Same as the streaming path: keep the structured field alongside
-          // the inline tags so structured-reasoning clients can render their
-          // own UI.
           if (SHOW_REASONING && reasoning) {
             finalMessage.reasoning = reasoning;
             finalMessage.reasoning_content = reasoning;
@@ -912,12 +869,8 @@ const modelChain = [
     console.error('[PROXY] NIM response:', JSON.stringify(error.response?.data ?? null));
 
     if (!res.headersSent) {
-      // If this fires after the streaming branch already called
-      // res.setHeader('Content-Type', 'text/event-stream') but before any
-      // actual write, res.json() below won't override it — Express's
-      // res.json() only sets Content-Type when it isn't already set. Force
-      // it back to JSON explicitly so the error body's declared type
-      // actually matches its content.
+      // Force JSON content type in case the streaming branch already set
+      // text/event-stream before failing.
       res.set('Content-Type', 'application/json');
       res.status(error.response?.status || 500).json({
         error: {
