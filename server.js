@@ -308,6 +308,20 @@ async function sendDiscordAlert(invalidModels) {
   }
 }
 
+// ─── Nemotron Formatting Enforcement ──────────────────────────────────────
+
+const NEMOTRON_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b';
+
+function enforceNemotronFormatting(content, model) {
+  if (typeof content !== 'string' || model !== NEMOTRON_MODEL) {
+    return content;
+  }
+
+  // Remove Markdown emphasis markers while preserving the actual text.
+  // This removes italic (*text*, _text_) and bold (**text**, __text__) markers.
+  return content.replace(/[*_]/g, '');
+}
+
 // ─── Helper: Safe Stream Writing ───────────────────────────────────────────
 
 function safeWrite(res, data) {
@@ -650,6 +664,13 @@ app.post('/v1/chat/completions', async (req, res) => {
             const normalizedDelta = normalizer.processDelta(delta);
             let clientContent = '';
 
+            if (normalizedDelta.content) {
+            normalizedDelta.content = enforceNemotronFormatting(
+            normalizedDelta.content,
+            usedModel
+            );
+            }
+
             if (SHOW_REASONING && inlineReasoning) {
               // Inline reasoning format: bake <thinking> tags into content
               // for clients that don't parse structured reasoning fields.
@@ -746,6 +767,12 @@ app.post('/v1/chat/completions', async (req, res) => {
         }
 
         const flushedDelta = normalizer.flush();
+        if (flushedDelta.content) {
+        flushedDelta.content = enforceNemotronFormatting(
+        flushedDelta.content,
+        usedModel
+          );
+        }
 
         // Stream ended while still mid <tool_call> tag (e.g. cut off by
         // max_tokens). Surface the raw partial tag as text instead of
@@ -854,6 +881,7 @@ app.post('/v1/chat/completions', async (req, res) => {
           const normalizedChoice = normalizeNonStreamChoice(choice, usedModel);
           let content = normalizedChoice.message?.content || '';
           const reasoning = normalizedChoice.message?.reasoning || '';
+          content = enforceNemotronFormatting(content, usedModel);
 
           // Recover tool calls the backend leaked into content as a raw
           // <tool_call> tag (see tools.js).
