@@ -64,49 +64,37 @@ validateConfig();
 // misbehaves, swap it for another ID from /v1/models.
 
 const MODEL_MAPPING = {
+  // Existing Nemotron models
   'gpt-3.5-turbo': 'nvidia/nemotron-3-super-120b-a12b',
   'gpt-4': 'nvidia/nemotron-3-ultra-550b-a55b',
-  'gpt-3.5': 'qwen/qwen3.5-397b-a17b',
-  'gpt-4-turbo': 'moonshotai/kimi-k2.6',
-  'claude-3-opus': 'openai/gpt-oss-120b',
-  'claude-3-sonnet': 'openai/gpt-oss-20b',
-  'gemini-pro': 'moonshotai/kimi-k3.1-pro',
-  'gemini-flash': 'z-ai/glm-5.3-flash',
-  'gemini-turbo': 'meta/llama-3.3-70b-instruct',
-  'gemini-turbo?': 'abacusai/dracarys-llama-3.1-70b-instruct',
-  'gpt-3.5o': 'nvidia/nemotron-mini-4b-instruct',
-  'gpt-4-flash': 'deepseek-ai/deepseek-v4-flash-0731',
-  'mistral': 'mistralai/mistral-large-3-675b-instruct-2512',
-  'mistral-turbo': 'mistralai/mistral-medium-3.5-128b',
-  'mistral-pro': 'mistralai/mistral-small-4-119b-2603',
-  'mistral-nemo': 'mistralai/mistral-nemotron',
-  'mistral-fast': 'mistralai/ministral-14b-instruct-2512',
-  'google-light': 'google/gemma-4-31b-it',
-  'google-lightest': 'google/gemma-2-2b-it',
-  'google-lighter': 'google/gemma-3n-e4b-it',
-  'm2.7': 'minimaxai/minimax-m2.7',
-  'm3': 'minimaxai/minimax-m3',
+
+  // Existing MiniMax
   'm3-flash': 'minimaxai/minimax-m3.1-flash',
-  'step-3.5-flash': 'stepfun-ai/step-3.5-flash',
-  'step-3.7-flash': 'stepfun-ai/step-3.7-flash'
+
+  // New RP candidates
+  'inkling-2-small': 'thinkingmachines/inkling-2-small',
+  'nemotron-super-vl': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'step-5': 'stepfun-ai/step-5-preview',
+  'glm-flash': 'z-ai/glm-5.3-flash',
+  'nemotron-bolt': 'nvidia/nemotron-3.5-bolt-e4b',
+  'nemotron-lightning': 'nvidia/nemotron-3.5-lightning-30b-a3b'
 };
 
-// Default model used when an unrecognized alias is requested.
-// (The old default, nvidia/llama-3.3-nemotron-super-49b-v1.5, now returns
-// HTTP 410 Gone from NVIDIA and was removed.)
-const DEFAULT_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b';
+// Default model
+const DEFAULT_MODEL = 'minimaxai/minimax-m3.1-flash';
 
+// Fallback models
 const FALLBACK_MODELS = [
-  'mistralai/mistral-medium-3.5-128b',
-  'mistralai/mistral-small-4-119b-2603',
-  'google/gemma-4-31b-it'
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'thinkingmachines/inkling-2-small',
+  'z-ai/glm-5.3-flash'
 ];
 
 // ─── Middleware ─────────────────────────────────────────────────────────────
 
 app.use(cors());
-// Set high since some long-context models support very large contexts.
 app.use(express.json({ limit: '50mb' }));
+
 
 // Catch malformed JSON bodies so clients get a clean OpenAI-style error
 // instead of Express's default HTML error page.
@@ -226,19 +214,19 @@ async function fetchLiveModelIds() {
 
 // Curated chat/RP candidates based on the NVIDIA Free Endpoint list.
 // This is not an API-verified pricing flag.
+
 const FREE_CHAT_MODEL_HINTS = [
-  'z-ai/glm-5.3-flash',
-  'kimi-k3.1-pro',
-  'mistral-large-4',
   'minimax-m3.1-flash',
-  'nemotron-3.5-super-vl-120b-a12b',
-  'step-5',
-  'glm-5-3-flash',
-  'nemotron-3.5-lightning-30b-a3b',
   'nemotron-3-ultra-550b-a55b',
-  'laguna-xs-2.1',
-  'nemotron-3.5-bolt-e4b'
+  'nemotron-3-super-120b-a12b',
+  'nemotron-3.5-super-vl-120b-a12b',
+  'thinkingmachines/inkling-2-small',
+  'step-5-preview',
+  'glm-5.3-flash',
+  'nemotron-3.5-bolt-e4b',
+  'nemotron-3.5-lightning-30b-a3b'
 ];
+
 
 function getDynamicChatModels(ids) {
   if (!DYNAMIC_MODELS_ENABLED) return [];
