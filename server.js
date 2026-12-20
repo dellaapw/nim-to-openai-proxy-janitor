@@ -350,7 +350,9 @@ async function callWithFallback(baseRequest, models, enableThinking, clientReaso
     const fullRequest = { ...baseRequest, model, ...reasoningPayload };
 
     if (DEBUG_MODE) {
-      console.log(`[DEBUG] Attempting ${model} with reasoning payload:`, JSON.stringify(reasoningPayload), `(timeout: ${timeoutMs}ms)`);
+      console.log(
+        `[DEBUG] Attempting ${model} (timeout: ${timeoutMs}ms)`
+      );
     }
 
     try {
@@ -366,17 +368,72 @@ async function callWithFallback(baseRequest, models, enableThinking, clientReaso
           timeout: timeoutMs
         }
       );
+
       return { response: res, model };
+
     } catch (err) {
       lastError = err;
-      console.warn(
-        `[FALLBACK] Model failed: ${model}`,
-        err.response?.status,
-        err.response?.data?.error?.message || err.message
+
+      let errorBody = err.response?.data ?? null;
+
+      // Axios may return an error response as a readable stream.
+      if (errorBody && typeof errorBody[Symbol.asyncIterator] === 'function') {
+        try {
+          const chunks = [];
+          let totalBytes = 0;
+          const maxBytes = 16384;
+
+          for await (const chunk of errorBody) {
+            const buffer = Buffer.isBuffer(chunk)
+              ? chunk
+              : Buffer.from(chunk);
+
+            if (totalBytes < maxBytes) {
+              const remaining = maxBytes - totalBytes;
+              chunks.push(buffer.subarray(0, remaining));
+            }
+
+            totalBytes += buffer.length;
+          }
+
+          const rawBody = Buffer.concat(chunks).toString('utf8');
+
+          try {
+            errorBody = JSON.parse(rawBody);
+          } catch {
+            errorBody = rawBody || null;
+          }
+
+          if (totalBytes > maxBytes) {
+            errorBody = `${typeof errorBody === 'string'
+              ? errorBody
+              : JSON.stringify(errorBody)} [truncated]`;
+          }
+        } catch (streamErr) {
+          errorBody = `[Could not read upstream error stream: ${streamErr.message}]`;
+        }
+      }
+
+      const errorMessage =
+        errorBody?.error?.message ||
+        errorBody?.message ||
+        (typeof errorBody === 'string' ? errorBody : null) ||
+        err.message;
+
+      console.error(
+        `[FALLBACK] Model failed: ${model} | ` +
+        `HTTP: ${err.response?.status ?? 'N/A'} | ` +
+        `Code: ${err.code ?? 'N/A'} | ` +
+        `Message: ${errorMessage}`
       );
-      if (DEBUG_MODE) {
-        console.log(`[DEBUG] Full request body sent to ${model}:`, JSON.stringify(fullRequest));
-        console.log(`[DEBUG] Full upstream error response:`, JSON.stringify(err.response?.data || null));
+
+      if (errorBody) {
+        console.error(
+          `[UPSTREAM ERROR BODY] ${model}:`,
+          typeof errorBody === 'string'
+            ? errorBody
+            : JSON.stringify(errorBody)
+        );
       }
     }
   }
