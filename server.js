@@ -505,10 +505,28 @@ async function callWithFallback(baseRequest, models, enableThinking, clientReaso
   const timeoutMs = resolveEffectiveThinking(enableThinking, clientReasoningEffort)
     ? REASONING_REQUEST_TIMEOUT_MS
     : REQUEST_TIMEOUT_MS;
+const reasoningPayload = getReasoningPayload(
+  model,
+  enableThinking,
+  clientReasoningEffort,
+  hasTools
+);
 
-  for (const model of models) {
-    const reasoningPayload = getReasoningPayload(model, enableThinking, clientReasoningEffort, hasTools);
-    const fullRequest = { ...baseRequest, model, ...reasoningPayload };
+const fullRequest = {
+  ...baseRequest,
+  model,
+  ...reasoningPayload
+};
+
+// Super VL: disable internal reasoning for roleplay.
+// Its reasoning can consume the token budget before visible content is generated.
+if (model === 'nvidia/nemotron-3.5-super-vl-120b-a12b') {
+  fullRequest.chat_template_kwargs = {
+    ...(baseRequest.chat_template_kwargs || {}),
+    ...(reasoningPayload.chat_template_kwargs || {}),
+    enable_thinking: false
+  };
+}
 
     if (DEBUG_MODE) {
       console.log(
