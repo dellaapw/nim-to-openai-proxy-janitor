@@ -299,16 +299,75 @@ async function sendDiscordAlert(invalidModels) {
 
 // ─── Nemotron Formatting Enforcement ──────────────────────────────────────
 
+
+// ─── Model-Specific Formatting Enforcement ────────────────────────────────
+
 const NEMOTRON_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b';
+const LIGHTNING_MODEL = 'nvidia/nemotron-3.5-lightning-30b-a3b';
+
+// Non-stream formatting for Lightning.
+// Preserve paragraph breaks while joining accidental single-line breaks.
+function formatLightningText(content) {
+  if (typeof content !== 'string') return content;
+
+  return content
+    .replace(/[*_]/g, '')
+    .replace(/\r\n?/g, '\n')
+    .split(/\n{2,}/)
+    .map(paragraph => paragraph.replace(/\n/g, ' '))
+    .join('\n\n');
+}
+
+// Stateful formatter for streaming responses.
+// It waits for newline boundaries so chunks are not joined incorrectly.
+function createLightningStreamFormatter() {
+  let pendingNewlines = '';
+
+  return {
+    process(content = '', final = false) {
+      let text = pendingNewlines + content;
+      pendingNewlines = '';
+
+      text = text
+        .replace(/[*_]/g, '')
+        .replace(/\r\n?/g, '\n');
+
+      const trailingNewlines = text.match(/\n+$/);
+
+      if (trailingNewlines) {
+        pendingNewlines = trailingNewlines[0];
+        text = text.slice(0, -pendingNewlines.length);
+      }
+
+      // Single line breaks become spaces.
+      // Blank lines remain paragraph separators.
+      text = text
+        .split(/\n{2,}/)
+        .map(paragraph => paragraph.replace(/\n/g, ' '))
+        .join('\n\n');
+
+      if (final && pendingNewlines) {
+        text += pendingNewlines.length >= 2 ? '\n\n' : '\n';
+        pendingNewlines = '';
+      }
+
+      return text;
+    }
+  };
+}
 
 function enforceNemotronFormatting(content, model) {
-  if (typeof content !== 'string' || model !== NEMOTRON_MODEL) {
-    return content;
+  if (typeof content !== 'string') return content;
+
+  if (model === LIGHTNING_MODEL) {
+    return formatLightningText(content);
   }
 
-  // Remove Markdown emphasis markers while preserving the actual text.
-  // This removes italic (*text*, _text_) and bold (**text**, __text__) markers.
-  return content.replace(/[*_]/g, '');
+  if (model === NEMOTRON_MODEL) {
+    return content.replace(/[*_]/g, '');
+  }
+
+  return content;
 }
 
 // ─── Helper: Safe Stream Writing ───────────────────────────────────────────
@@ -667,10 +726,13 @@ app.post('/v1/chat/completions', async (req, res) => {
       let debugChunks = 0; // limits [DEBUG] stream logging to the first chunks
       // Always-on counters for the [STREAM] Summary log line.
       let statRawContent = 0, statRawReasoning = 0, statOutContent = 0, statFinish = null;
-      const normalizer = new StreamNormalizer(usedModel);
-      // See tools.js — catches models that leak tool calls into content as a
-      // raw <tool_call> tag instead of NIM's structured tool_calls field.
-      const toolRecovery = new ToolCallStreamRecovery();
+     const normalizer = new StreamNormalizer(usedModel);
+
+    const lightningFormatter = usedModel === LIGHTNING_MODEL
+    ? createLightningStreamFormatter()
+    : null;
+
+const toolRecovery = new ToolCallStreamRecovery();
 
       const cleanup = () => {
         if (cleanedUp) return;
@@ -710,12 +772,11 @@ app.post('/v1/chat/completions', async (req, res) => {
             const normalizedDelta = normalizer.processDelta(delta);
             let clientContent = '';
 
-            if (normalizedDelta.content) {
-            normalizedDelta.content = enforceNemotronFormatting(
-            normalizedDelta.content,
-            usedModel
-            );
-            }
+           if (normalizedDelta.content) {
+          normalizedDelta.content = lightningFormatter
+          ? lightningFormatter.process(normalizedDelta.content)
+          : enforceNemotronFormatting(normalizedDelta.content, usedModel);
+          }
 
             if (SHOW_REASONING && inlineReasoning) {
               // Inline reasoning format: bake <thinking> tags into content
@@ -812,13 +873,19 @@ app.post('/v1/chat/completions', async (req, res) => {
           }
         }
 
-        const flushedDelta = normalizer.flush();
-        if (flushedDelta.content) {
-        flushedDelta.content = enforceNemotronFormatting(
+       const flushedDelta = normalizer.flush();
+
+      if (lightningFormatter) {
+      flushedDelta.content = lightningFormatter.process(
+        flushedDelta.content || '',
+        true
+      );
+    } else if (flushedDelta.content) {
+      flushedDelta.content = enforceNemotronFormatting(
         flushedDelta.content,
         usedModel
-          );
-        }
+      );
+    }
 
         // Stream ended while still mid <tool_call> tag (e.g. cut off by
         // max_tokens). Surface the raw partial tag as text instead of
