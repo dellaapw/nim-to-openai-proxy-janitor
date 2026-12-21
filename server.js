@@ -299,61 +299,175 @@ async function sendDiscordAlert(invalidModels) {
 
 // ─── Nemotron Formatting Enforcement ──────────────────────────────────────
 
-
-// ─── Model-Specific Formatting Enforcement ────────────────────────────────
+ // ─── Model-Specific Formatting Enforcement ────────────────────────────────
 
 const NEMOTRON_MODEL = 'nvidia/nemotron-3-ultra-550b-a55b';
 const LIGHTNING_MODEL = 'nvidia/nemotron-3.5-lightning-30b-a3b';
 
-// Non-stream formatting for Lightning.
-// Preserve paragraph breaks while joining accidental single-line breaks.
+function createLightningStreamFormatter() {
+  let inputBuffer = '';
+  let shortParagraphs = [];
+  let recentSentenceKeys = [];
+  let hasEmittedParagraph = false;
+
+  function sentenceKey(sentence) {
+    return sentence
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function cleanParagraph(raw) {
+    let paragraph = raw
+      .replace(/[*_]/g, '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/\n/g, ' ')
+      .replace(/[ \t]+/g, ' ')
+      .trim();
+
+    if (!paragraph) return '';
+
+    // Do not deduplicate quoted dialogue.
+    const isDialogue = /^(?:["'“‘])/.test(paragraph);
+
+    if (isDialogue) return paragraph;
+
+    const sentences = paragraph.split(
+      /(?<=[.!?])\s+(?=[A-Z"'“‘])/u
+    );
+
+    const kept = [];
+
+    for (const sentence of sentences) {
+      const key = sentenceKey(sentence);
+
+      if (!key) continue;
+
+      // Remove exact repeated narration only.
+      if (recentSentenceKeys.includes(key)) continue;
+
+      kept.push(sentence);
+      recentSentenceKeys.push(key);
+
+      // Keep a rolling window of the last 8 narration sentences.
+      if (recentSentenceKeys.length > 8) {
+        recentSentenceKeys.shift();
+      }
+    }
+
+    return kept.join(' ').trim();
+  }
+
+  function flushShortParagraphs() {
+    if (shortParagraphs.length === 0) return '';
+
+    const result = shortParagraphs.join(' ');
+    shortParagraphs = [];
+
+    return result;
+  }
+
+  function queueParagraph(raw) {
+    const paragraph = cleanParagraph(raw);
+
+    if (!paragraph) return [];
+
+    const isDialogue = /^(?:["'“‘])/.test(paragraph);
+    const wordCount = paragraph.split(/\s+/).length;
+
+    // Collect short narration fragments.
+    const isShortFragment =
+      !isDialogue &&
+      paragraph.length <= 90 &&
+      wordCount <= 10;
+
+    if (isShortFragment) {
+      shortParagraphs.push(paragraph);
+
+      // Flush after 4 short fragments.
+      if (shortParagraphs.length >= 4) {
+        return [flushShortParagraphs()];
+      }
+
+      return [];
+    }
+
+    // Preserve longer paragraphs and dialogue as separate paragraphs.
+    const output = [];
+    const pending = flushShortParagraphs();
+
+    if (pending) output.push(pending);
+
+    output.push(paragraph);
+
+    return output;
+  }
+
+  function process(content = '', final = false) {
+    if (typeof content !== 'string') return '';
+
+    inputBuffer += content.replace(/\r\n?/g, '\n');
+
+    const output = [];
+
+    function emit(paragraph) {
+      if (!paragraph) return;
+
+      output.push(
+        hasEmittedParagraph ? `\n\n${paragraph}` : paragraph
+      );
+
+      hasEmittedParagraph = true;
+    }
+
+    // Process only complete paragraphs.
+    let separatorIndex;
+
+    while ((separatorIndex = inputBuffer.search(/\n{2,}/)) !== -1) {
+      const rawParagraph = inputBuffer.slice(0, separatorIndex);
+
+      inputBuffer = inputBuffer.slice(separatorIndex)
+        .replace(/^\n+/, '');
+
+      const paragraphs = queueParagraph(rawParagraph);
+
+      for (const paragraph of paragraphs) {
+        emit(paragraph);
+      }
+    }
+
+    if (final) {
+      // Process the remaining incomplete paragraph.
+      if (inputBuffer.trim()) {
+        const paragraphs = queueParagraph(inputBuffer);
+
+        for (const paragraph of paragraphs) {
+          emit(paragraph);
+        }
+      }
+
+      inputBuffer = '';
+
+      // Flush any remaining short fragments.
+      const pending = flushShortParagraphs();
+
+      if (pending) emit(pending);
+    }
+
+    return output.join('');
+  }
+
+  return { process };
+}
+
+// Non-stream response uses the same formatting rules.
 function formatLightningText(content) {
   if (typeof content !== 'string') return content;
 
-  return content
-    .replace(/[*_]/g, '')
-    .replace(/\r\n?/g, '\n')
-    .split(/\n{2,}/)
-    .map(paragraph => paragraph.replace(/\n/g, ' '))
-    .join('\n\n');
-}
+  const formatter = createLightningStreamFormatter();
 
-// Stateful formatter for streaming responses.
-// It waits for newline boundaries so chunks are not joined incorrectly.
-function createLightningStreamFormatter() {
-  let pendingNewlines = '';
-
-  return {
-    process(content = '', final = false) {
-      let text = pendingNewlines + content;
-      pendingNewlines = '';
-
-      text = text
-        .replace(/[*_]/g, '')
-        .replace(/\r\n?/g, '\n');
-
-      const trailingNewlines = text.match(/\n+$/);
-
-      if (trailingNewlines) {
-        pendingNewlines = trailingNewlines[0];
-        text = text.slice(0, -pendingNewlines.length);
-      }
-
-      // Single line breaks become spaces.
-      // Blank lines remain paragraph separators.
-      text = text
-        .split(/\n{2,}/)
-        .map(paragraph => paragraph.replace(/\n/g, ' '))
-        .join('\n\n');
-
-      if (final && pendingNewlines) {
-        text += pendingNewlines.length >= 2 ? '\n\n' : '\n';
-        pendingNewlines = '';
-      }
-
-      return text;
-    }
-  };
+  return formatter.process(content, true);
 }
 
 function enforceNemotronFormatting(content, model) {
@@ -727,12 +841,10 @@ app.post('/v1/chat/completions', async (req, res) => {
       // Always-on counters for the [STREAM] Summary log line.
       let statRawContent = 0, statRawReasoning = 0, statOutContent = 0, statFinish = null;
      const normalizer = new StreamNormalizer(usedModel);
-
-    const lightningFormatter = usedModel === LIGHTNING_MODEL
-    ? createLightningStreamFormatter()
-    : null;
-
-const toolRecovery = new ToolCallStreamRecovery();
+       const lightningFormatter = usedModel === LIGHTNING_MODEL
+      ? createLightningStreamFormatter()
+      : null;
+    const toolRecovery = new ToolCallStreamRecovery();
 
       const cleanup = () => {
         if (cleanedUp) return;
@@ -773,9 +885,9 @@ const toolRecovery = new ToolCallStreamRecovery();
             let clientContent = '';
 
            if (normalizedDelta.content) {
-          normalizedDelta.content = lightningFormatter
-          ? lightningFormatter.process(normalizedDelta.content)
-          : enforceNemotronFormatting(normalizedDelta.content, usedModel);
+            normalizedDelta.content = lightningFormatter
+              ? lightningFormatter.process(normalizedDelta.content)
+              : enforceNemotronFormatting(normalizedDelta.content, usedModel);
           }
 
             if (SHOW_REASONING && inlineReasoning) {
@@ -875,17 +987,17 @@ const toolRecovery = new ToolCallStreamRecovery();
 
        const flushedDelta = normalizer.flush();
 
-      if (lightningFormatter) {
-      flushedDelta.content = lightningFormatter.process(
-        flushedDelta.content || '',
-        true
-      );
-    } else if (flushedDelta.content) {
-      flushedDelta.content = enforceNemotronFormatting(
-        flushedDelta.content,
-        usedModel
-      );
-    }
+        if (lightningFormatter) {
+          flushedDelta.content = lightningFormatter.process(
+            flushedDelta.content || '',
+            true
+          );
+        } else if (flushedDelta.content) {
+          flushedDelta.content = enforceNemotronFormatting(
+            flushedDelta.content,
+            usedModel
+          );
+        }
 
         // Stream ended while still mid <tool_call> tag (e.g. cut off by
         // max_tokens). Surface the raw partial tag as text instead of
